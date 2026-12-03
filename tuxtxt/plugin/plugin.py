@@ -1,9 +1,10 @@
-from enigma import eTuxtxtApp, getDesktop
-from Screens.Screen import Screen
-from Plugins.Plugin import PluginDescriptor
 from Components.ActionMap import NumberActionMap
-from Screens.PictureInPicture import PipPigMode
 from Components.config import config
+from Plugins.Plugin import PluginDescriptor
+from Screens.PictureInPicture import PipPigMode
+from Screens.Screen import Screen
+
+from enigma import eTuxtxtApp, getDesktop
 
 try:
 	from enigma import AVControl
@@ -70,9 +71,7 @@ class ShellStarter(Screen):
 			pass
 		self.skin = ShellStarter.skin
 		Screen.__init__(self, session)
-		self.session = session
-		eTuxtxtApp.getInstance().appClosed.get().append(self.appClosed)
-		eTuxtxtApp.getInstance().startUi()
+		self.onClose.append(self.closeTeletext)
 		self["actions"] = NumberActionMap(["TeletextActions", "NumberActions"],
 		{
 			"0": self.handleNumberKey,
@@ -102,20 +101,33 @@ class ShellStarter(Screen):
 			"exit": self.handleKeyExit,
 		})
 		PipPigMode(True)
+		app = eTuxtxtApp.getInstance()
+		app.appClosed.get().append(self.appClosed)
+		app.startUi()
 
 	def appClosed(self):
-		eTuxtxtApp.getInstance().appClosed.get().remove(self.appClosed)
-		#force redraw
+		callbacks = eTuxtxtApp.getInstance().appClosed.get()
+		if self.appClosed not in callbacks:
+			return
+		callbacks.remove(self.appClosed)
+		self.close()
+
+	def closeTeletext(self):
+		# Enigma2 can close the screen before the native TuxTXT UI exits.
+		callbacks = eTuxtxtApp.getInstance().appClosed.get()
+		if self.appClosed in callbacks:
+			callbacks.remove(self.appClosed)
+			self.handleKeyExit()
 		dsk = getDesktop(0)
 		dsk.resize(dsk.size())
 		PipPigMode(False)
-		if hasattr(self.session, "pip"):
-			self.session.pip.relocate()
+		pip = getattr(self.session, "pip", None)
+		if pip is not None:
+			pip.relocate()
 		try:  # config.osd.alpha may not be available everywhere
 			self.setOSDAlpha(config.osd.alpha)
-		except:
+		except (AttributeError, OSError):
 			pass
-		self.close()
 
 	def handleNumberKey(self, key):
 		eTuxtxtApp.getInstance().handleKey(key)
