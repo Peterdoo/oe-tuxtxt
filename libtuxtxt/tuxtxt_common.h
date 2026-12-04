@@ -22,6 +22,7 @@
 #endif
 
 #include <linux/input.h>
+#include "tuxtxt_compose.h"
 
 void writeproc(const char* dest, const char *value);
 
@@ -1153,6 +1154,25 @@ void tuxtxt_erase_page(int magazine)
 	pthread_mutex_unlock(&tuxtxt_cache_lock);
 }
 
+/* C4 (erase page): the packets X/1 to X/28 of the previous transmission of a page are erased, which includes the
+ * enhancement data (packets 26 to 28) kept in pageinfo.ext. Otherwise they would be applied to the next version of
+ * the page if that one carries no packets 26 of its own.
+ * The blocks are invalidated in place and not freed, because the display thread reads them without taking the
+ * cache lock: 0xFF is a hamming error, which ends the evaluation of the triplets. */
+static void tuxtxt_erase_enhancement(tstPageinfo *pageinfo)
+{
+	int d;
+
+	if (!pageinfo->ext)
+		return;
+	for (d = 0; d < 16; d++)
+		if (pageinfo->ext->p26[d])
+			memset(pageinfo->ext->p26[d], 0xFF, 13 * 3);
+	if (pageinfo->ext->p27)
+		memset(pageinfo->ext->p27, 0, 4 * sizeof(tstp27));
+	pageinfo->ext->p28Received = 0;
+}
+
 void tuxtxt_allocate_cache(int magazine)
 {
 	/* check cachetable and allocate memory if needed */
@@ -1335,6 +1355,7 @@ void *tuxtxt_CacheThread(void *arg)
 						memset(tuxtxt_cache.astCachetable[tuxtxt_cache.current_page[magazine]][tuxtxt_cache.current_subpage[magazine]]->data, ' ', 23*40);
 #endif
 						memset(pagedata[magazine],' ', 23*40);
+						tuxtxt_erase_enhancement(pageinfo_thread);
 					}
 					if (dehamming[vtxt_row[9]] & 8)   /* C8 -> update page */
 						doupdate = tuxtxt_cache.page_receiving;
@@ -2183,12 +2204,14 @@ int tuxtxt_eval_triplet(int iOData, tstCachedPage *pstCachedPage,
 		default:
 			if (iMode == 0x10 && iData == 0x2a)
 				iData = '@';
-			if (iMode >= 0x10 && page_char[offset] == iData)
+			/* as in EN 300 706: the triplet character replaces the body character (only printable codes; control codes would blank the cell) */
+			if (iMode >= 0x10 && iData >= 0x20)
 			{
 #if TUXTXT_DEBUG
 				if (dumpl25)
 					printf("  ,%02d G0 #%02x %c +diacr. %x", iAddress, iData, iData, iMode & 0x0f);
 #endif
+				page_char[offset] = iData;
 				if (*endcol < 0) /* passive object */
 				{
 					attrPassive->charset = C_G0P;
@@ -2513,7 +2536,7 @@ void tuxtxt_eval_l25(unsigned char* page_char, tstPageAttr *page_atrb, int hintm
 		{
 			tstExtData *e = pi->ext;
 
-			if (e->p26[0])
+			if (e->p26[0] && deh24(e->p26[0]) >= 0) /* not erased */
 				p26Received = 1;
 
 			if (e->p27)
@@ -3873,7 +3896,7 @@ int tuxtxt_RenderChar(unsigned char *lfb, // pointer to render buffer, min. font
 			Char = G2table[1][Char-0x20];
 		else if (national_subset_local == NAT_GR)
 			Char = G2table[2][Char-0x20];
-		else if (national_subset_local == NAT_AR)
+		else if (national_subset_local == NAT_AR || national_subset_local == NAT_HB)
 			Char = G2table[3][Char-0x20];
 		else
 			Char = G2table[0][Char-0x20];
@@ -4145,6 +4168,18 @@ void tuxtxt_FillBorder(tstRenderInfo* renderinfo, int color)
 }
 
 
+/* Bitmap strike (tuxtxt.otb contains strikes of 21, 22 and 23 pixels) for a given character cell width.
+ * Used for the initial size as well as whenever the cell width changes, so that a page keeps the same
+ * font weight before and after the width has been changed temporarily (e.g. to draw long TOP texts). */
+static int tuxtxt_otb_size(int fontwidth)
+{
+	if (fontwidth < 11)
+		return 21;
+	if (fontwidth < 13)
+		return 22;
+	return 23;
+}
+
 void tuxtxt_setfontwidth(tstRenderInfo* renderinfo,int newwidth)
 {
 	if (renderinfo->fontwidth != newwidth)
@@ -4159,12 +4194,7 @@ void tuxtxt_setfontwidth(tstRenderInfo* renderinfo,int newwidth)
 #endif
 		else
 		{
-			if (newwidth < 11)
-				newwidth = 21;
-			else if (newwidth < 14)
-				newwidth = 22;
-			else
-				newwidth = 23;
+			newwidth = tuxtxt_otb_size(newwidth);
 #if ((defined(FREETYPE_MAJOR)) && (((FREETYPE_MAJOR == 2) && (((FREETYPE_MINOR == 1) && (FREETYPE_PATCH >= 9)) || (FREETYPE_MINOR > 1))) || (FREETYPE_MAJOR > 2)))
 			renderinfo->typettf.width  = renderinfo->typettf.height = (FT_UShort) newwidth;
 #else
@@ -4247,6 +4277,23 @@ void tuxtxt_RenderCharIntern(tstRenderInfo* renderinfo,int Char, tstPageAttr *At
 	else
 		xfactor = 1;
 
+	int diacrit = Attribute->diacrit;
+	/* G2 accent + base letter: use the precomposed glyph if the font has one (no bitmap merging needed) */
+	if (diacrit && national_subset_local != NAT_SC && national_subset_local != NAT_RB && national_subset_local != NAT_UA &&
+	    national_subset_local != NAT_GR && national_subset_local != NAT_HB && national_subset_local != NAT_AR)
+	{
+		int pc = tuxtxt_compose_char(alphachar, diacrit);
+		if (pc && FT_Get_Char_Index(renderinfo->face, pc))
+		{
+			alphachar = pc;
+			diacrit = 0;
+		}
+	}
+	/* G2 accent on a lower case i: the accent replaces the dot, so use the dotless i (U+0131) as base for merging */
+	if (diacrit && alphachar == 'i' && national_subset_local != NAT_SC && national_subset_local != NAT_RB && national_subset_local != NAT_UA &&
+	    national_subset_local != NAT_GR && national_subset_local != NAT_HB && national_subset_local != NAT_AR &&
+	    FT_Get_Char_Index(renderinfo->face, 0x0131))
+		alphachar = 0x0131;
 	if (!(glyph = FT_Get_Char_Index(renderinfo->face, alphachar)))
 	{
 #if TUXTXT_DEBUG
@@ -4274,44 +4321,70 @@ void tuxtxt_RenderCharIntern(tstRenderInfo* renderinfo,int Char, tstPageAttr *At
 
 	/* render char */
 	sbitbuffer = renderinfo->sbit->buffer;
-	char localbuffer[1000]; // should be enough to store one character-bitmap...
 	// add diacritical marks
-	if (Attribute->diacrit)
+	if (diacrit)
 	{
-		FTC_SBit        sbit_diacrit;
+		FTC_SBitRec     acc;               /* private copy: the cache may recycle its entries on the next lookup */
+		unsigned char   accbuffer[1000];
+		int             accok = 0;
+		int             baseglyph = glyph;
+		int             lowering = 0, synth = 0;
 
 		if ((national_subset_local == NAT_SC) || (national_subset_local == NAT_RB) || (national_subset_local == NAT_UA))
-			Char = G2table[1][0x20+ Attribute->diacrit];
+			Char = G2table[1][0x20+ diacrit];
 		else if (national_subset_local == NAT_GR)
-			Char = G2table[2][0x20+ Attribute->diacrit];
+			Char = G2table[2][0x20+ diacrit];
 		else if (national_subset_local == NAT_HB)
-			Char = G2table[3][0x20+ Attribute->diacrit];
+			Char = G2table[3][0x20+ diacrit];
 		else if (national_subset_local == NAT_AR)
-			Char = G2table[4][0x20+ Attribute->diacrit];
+			Char = G2table[3][0x20+ diacrit];
 		else
-			Char = G2table[0][0x20+ Attribute->diacrit];
-		if ((glyph = FT_Get_Char_Index(renderinfo->face, Char)))
+			Char = G2table[0][0x20+ diacrit];
+		if (!FT_Get_Char_Index(renderinfo->face, Char))
+			Char = tuxtxt_accent_substitute(Char);
+		accok = tuxtxt_get_accent(renderinfo, Char, &acc, accbuffer, sizeof(accbuffer));
+		if (!accok || !tuxtxt_sbit_ink(&acc, 0, 0, 0, 0))
 		{
-#if ((defined(FREETYPE_MAJOR)) && (((FREETYPE_MAJOR == 2) && (((FREETYPE_MINOR == 1) && (FREETYPE_PATCH >= 9)) || (FREETYPE_MINOR > 1))) || (FREETYPE_MAJOR > 2)))
-			if ((error = FTC_SBitCache_Lookup(renderinfo->cache, &renderinfo->typettf, glyph, &sbit_diacrit, NULL)) == 0)
-#else
-			if ((error = FTC_SBit_Cache_Lookup(renderinfo->cache, &renderinfo->typettf, glyph, &sbit_diacrit)) == 0)
-#endif
-			{
-					sbitbuffer = localbuffer;
-					memcpy(sbitbuffer,renderinfo->sbit->buffer,renderinfo->sbit->pitch*renderinfo->sbit->height);
+			/* the accent glyph is missing or a blank bitmap in this strike (21/22 pixel strikes of tuxtxt.otb) */
+			FTC_SBitRec     a2;
+			unsigned char   b2[1000];
+			int             sub = tuxtxt_accent_substitute(Char);
 
-					for (Row = 0; Row < renderinfo->sbit->height; Row++)
-					{
-						for (Pitch = 0; Pitch < renderinfo->sbit->pitch; Pitch++)
-						{
-							if (sbit_diacrit->pitch > Pitch && sbit_diacrit->height > Row)
-								sbitbuffer[Row*renderinfo->sbit->pitch+Pitch] |= sbit_diacrit->buffer[Row*renderinfo->sbit->pitch+Pitch];
-						}
-					}
-				}
+			accok = 0;
+			if (sub != Char && tuxtxt_get_accent(renderinfo, sub, &a2, b2, sizeof(b2)) && tuxtxt_sbit_ink(&a2, 0, 0, 0, 0))
+			{
+				memcpy(accbuffer, b2, a2.pitch * a2.height);
+				acc = a2;
+				acc.buffer = accbuffer;
+				accok = lowering = 1;
+			}
+			else
+				synth = 1;
+		}
+		/* the lookups above may have recycled the cache entry of the base glyph: fetch it again */
+		if ((error = TUXTXT_SBIT_LOOKUP(renderinfo, baseglyph, &renderinfo->sbit)) != 0)
+		{
+			tuxtxt_FillRect(renderinfo->lfb,renderinfo->fix_screeninfo.line_length,renderinfo->PosX, renderinfo->PosY + yoffset, curfontwidth, renderinfo->fontheight, bgcolor);
+			renderinfo->PosX += curfontwidth;
+			return;
+		}
+		sbitbuffer = renderinfo->sbit->buffer;
+		if (accok && lowering)
+			tuxtxt_lower_accent(&acc, renderinfo->sbit, 0);
+		else if (accok && !synth)
+			tuxtxt_lower_accent(&acc, renderinfo->sbit, 2);   /* e.g. an acute at capital height over a lowercase letter */
+		else if (synth)
+			accok = tuxtxt_make_accent(&acc, accbuffer, diacrit, renderinfo->sbit);
+		if (accok)
+		{
+			FTC_SBit merged = tuxtxt_merge_sbit(renderinfo->sbit, &acc);
+			if (merged)
+			{
+				renderinfo->sbit = merged;
+				sbitbuffer = merged->buffer;
 			}
 		}
+	}
 
     int backupTTFshiftY = renderinfo->TTFShiftY;
     if (national_subset_local == NAT_AR) 
@@ -4320,19 +4393,25 @@ void tuxtxt_RenderCharIntern(tstRenderInfo* renderinfo,int Char, tstPageAttr *At
 		unsigned char *p;
 		int f; /* running counter for zoom factor */
 		int he = renderinfo->sbit->height; // sbit->height should not be altered, I guess
-		Row = factor * (renderinfo->ascender - renderinfo->sbit->top + renderinfo->TTFShiftY);
-		if (Row < 0)
+		/* number of bitmap (source) rows above the cell top; Row is in screen rows, i.e. multiplied by 'factor' (double height).
+		 * The original code used the scaled value to skip source rows, so with factor 2 glyphs that start above the cell
+		 * (bitmap top above the ascender) were shifted by a different amount than the others. */
+		int srow = renderinfo->ascender - renderinfo->sbit->top + renderinfo->TTFShiftY;
+		if (srow < 0)
 		{
-		    sbitbuffer  -= renderinfo->sbit->pitch*Row;
-		    he += Row;
-		    Row = 0;
+			int skip = -srow < he ? -srow : he;
+			if (skip)
+				sbitbuffer += renderinfo->sbit->pitch * skip;
+			he -= skip;
+			srow = 0;
 		}
-		else		
-				tuxtxt_FillRect(renderinfo->lfb,renderinfo->fix_screeninfo.line_length,renderinfo->PosX, renderinfo->PosY + yoffset, curfontwidth, Row, bgcolor); /* fill upper margin */
-
-		if (renderinfo->ascender - renderinfo->sbit->top + renderinfo->TTFShiftY + he > renderinfo->fontheight)
-			he = renderinfo->fontheight - renderinfo->ascender + renderinfo->sbit->top - renderinfo->TTFShiftY; /* limit char height to defined/calculated fontheight */
-		if (he < 0) he = renderinfo->fontheight;
+		if (srow > renderinfo->fontheight)
+			srow = renderinfo->fontheight;
+		if (he > renderinfo->fontheight - srow)
+			he = renderinfo->fontheight - srow;
+		Row = factor * srow;
+		if (Row)
+			tuxtxt_FillRect(renderinfo->lfb,renderinfo->fix_screeninfo.line_length,renderinfo->PosX, renderinfo->PosY + yoffset, curfontwidth, Row, bgcolor); /* fill upper margin */
 
 		p = renderinfo->lfb + renderinfo->PosX*4 + (yoffset + renderinfo->PosY + Row) * renderinfo->fix_screeninfo.line_length; /* running pointer into framebuffer */
 		for (Row = he; Row; Row--) /* row counts up, but down may be a little faster :) */
@@ -4427,9 +4506,10 @@ void tuxtxt_RenderCharIntern(tstRenderInfo* renderinfo,int Char, tstPageAttr *At
 			p = pstart + factor*renderinfo->fix_screeninfo.line_length;
 		}
 
-		Row = renderinfo->ascender - renderinfo->sbit->top + he + renderinfo->TTFShiftY;
+		/* Use the clipped origin here as well, or the lower margin erases descenders. */
+		Row = srow + he;
 		/* if transparency and pixel up from current position has fgcolor then render border */
-		if (renderinfo->transpmode == 1)
+		if (renderinfo->transpmode == 1 && Row < renderinfo->fontheight)
 		{
 			int pixel;
 			for (pixel = 0; pixel < curfontwidth; pixel++)
@@ -5517,12 +5597,12 @@ int tuxtxt_InitRendering(tstRenderInfo* renderinfo,int setTVFormat)
 	{
 #if ((defined(FREETYPE_MAJOR)) && (((FREETYPE_MAJOR == 2) && (((FREETYPE_MINOR == 1) && (FREETYPE_PATCH >= 9)) || (FREETYPE_MINOR > 1))) || (FREETYPE_MAJOR > 2)))
 		renderinfo->typettf.face_id = (FTC_FaceID) TUXTXTOTBVAR;
-		renderinfo->typettf.width  = (FT_UShort) 23;
-		renderinfo->typettf.height = (FT_UShort) 23;
+		renderinfo->typettf.width  = (FT_UShort) tuxtxt_otb_size(renderinfo->fontwidth);
+		renderinfo->typettf.height = (FT_UShort) tuxtxt_otb_size(renderinfo->fontwidth);
 #else
 		renderinfo->typettf.font.face_id = (FTC_FaceID) TUXTXTOTBVAR;
-		renderinfo->typettf.font.pix_width  = (FT_UShort) 23;
-		renderinfo->typettf.font.pix_height = (FT_UShort) 23;
+		renderinfo->typettf.font.pix_width  = (FT_UShort) tuxtxt_otb_size(renderinfo->fontwidth);
+		renderinfo->typettf.font.pix_height = (FT_UShort) tuxtxt_otb_size(renderinfo->fontwidth);
 #endif
 	}
 
